@@ -536,7 +536,35 @@ QPDFPageObjectHelper::addContentTokenFilter(
 
 bool
 QPDFPageObjectHelper::removeUnreferencedResourcesHelper(
-    QPDFPageObjectHelper ph, std::set<std::string>& unresolved)
+    QPDFPageObjectHelper ph, std::set<std::string>& unresolved, ResourceCache* cache)
+{
+    // For a shared (indirect) form XObject, the scan result and the pruning side effects are
+    // the same no matter which page reaches it, and pruning is idempotent. Cache per obj/gen so
+    // each distinct form is decompressed and tokenized once per document instead of once per
+    // page that references it.
+    const bool cacheable = cache && ph.oh().isFormXObject() && ph.oh().isIndirect();
+    if (cacheable) {
+        auto it = cache->form_results.find(ph.oh().getObjGen());
+        if (it != cache->form_results.end()) {
+            unresolved.insert(it->second.second.begin(), it->second.second.end());
+            return it->second.first;
+        }
+    }
+    std::set<std::string> local_unresolved;
+    bool result = removeUnreferencedResourcesImpl(ph, unresolved, local_unresolved);
+    unresolved.insert(local_unresolved.begin(), local_unresolved.end());
+    if (cacheable) {
+        cache->form_results.emplace(
+            ph.oh().getObjGen(), std::make_pair(result, std::move(local_unresolved)));
+    }
+    return result;
+}
+
+bool
+QPDFPageObjectHelper::removeUnreferencedResourcesImpl(
+    QPDFPageObjectHelper ph,
+    std::set<std::string>& unresolved,
+    std::set<std::string>& local_unresolved)
 {
     const bool is_page = !ph.oh().isFormXObject();
     if (!is_page) {
@@ -566,22 +594,30 @@ QPDFPageObjectHelper::removeUnreferencedResourcesHelper(
     // We will walk through /Font and /XObject dictionaries, removing any resources that are not
     // referenced. We must make copies of resource dictionaries down into the dictionaries are
     // mutating to prevent mutating one dictionary from having the side effect of mutating the one
-    // it was copied from.
+    // it was copied from. Rather than copying the full sub-dictionaries and removing unreferenced
+    // keys one at a time, we build the replacements by intersection: for a large resource
+    // dictionary shared by many pages, copy-then-remove is O(entries) dictionary mutations per
+    // page while intersection-build only inserts the handful of entries each page actually keeps.
     QPDFObjectHandle resources = ph.getAttribute("/Resources", true);
-    std::vector<QPDFObjectHandle> rdicts;
+    struct RDict
+    {
+        std::string rtype;
+        QPDFObjectHandle dict;
+        std::set<std::string> keys;
+    };
+    std::vector<RDict> rdicts;
     std::set<std::string> known_names;
     if (resources.isDictionary()) {
         for (auto const& iter: {"/Font", "/XObject"}) {
             QPDFObjectHandle dict = resources.getKey(iter);
             if (dict.isDictionary()) {
-                dict = resources.replaceKeyAndGetNew(iter, dict.shallowCopy());
-                rdicts.push_back(dict);
-                known_names.merge(dict.getKeys());
+                std::set<std::string> keys = dict.getKeys();
+                known_names.insert(keys.begin(), keys.end());
+                rdicts.push_back({iter, dict, std::move(keys)});
             }
         }
     }
 
-    std::set<std::string> local_unresolved;
     auto const& names_by_rtype = rf.getNamesByResourceType();
     for (auto const& i1: {"/Font", "/XObject"}) {
         auto it = names_by_rtype.find(i1);
@@ -591,7 +627,6 @@ QPDFPageObjectHelper::removeUnreferencedResourcesHelper(
         for (auto const& n_iter: it->second) {
             std::string const& name = n_iter.first;
             if (!known_names.contains(name)) {
-                unresolved.insert(name);
                 local_unresolved.insert(name);
             }
         }
@@ -616,18 +651,25 @@ QPDFPageObjectHelper::removeUnreferencedResourcesHelper(
         // only sad thing is that it was a false positive that alerted me to a logic error in the
         // code, and any future such errors would now be hidden.
         QTC::TC("qpdf", "QPDFPageObjectHelper unresolved names");
+        // Match the legacy side effect of localizing the sub-dictionaries even when giving up.
+        for (auto& rd: rdicts) {
+            resources.replaceKeyAndGetNew(rd.rtype, rd.dict.shallowCopy());
+        }
         return false;
     }
 
-    for (auto& dict: rdicts) {
-        for (auto const& key: dict.getKeys()) {
+    for (auto& rd: rdicts) {
+        auto replacement = QPDFObjectHandle::newDictionary();
+        for (auto const& key: rd.keys) {
             if (is_page && unresolved.contains(key)) {
                 // This name is referenced by some nested form xobject, so don't remove it.
                 QTC::TC("qpdf", "QPDFPageObjectHelper resolving unresolved");
-            } else if (!rf.getNames().contains(key)) {
-                dict.removeKey(key);
+                replacement.replaceKey(key, rd.dict.getKey(key));
+            } else if (rf.getNames().contains(key)) {
+                replacement.replaceKey(key, rd.dict.getKey(key));
             }
         }
+        resources.replaceKeyAndGetNew(rd.rtype, replacement);
     }
     return true;
 }
@@ -635,18 +677,54 @@ QPDFPageObjectHelper::removeUnreferencedResourcesHelper(
 void
 QPDFPageObjectHelper::removeUnreferencedResources()
 {
+    ResourceCache cache;
+    removeUnreferencedResources(cache);
+}
+
+void
+QPDFPageObjectHelper::removeUnreferencedResources(ResourceCache& cache)
+{
     // Accumulate a list of unresolved names across all nested form XObjects.
     std::set<std::string> unresolved;
     bool any_failures = false;
+
+    // When multiple pages share the same indirect /XObject resource dictionary, the set of form
+    // XObjects reachable from it — and therefore the scan outcome — is identical for every such
+    // page. Cache the outcome per dictionary obj/gen so the traversal runs once per document
+    // instead of once per page. The cached unresolved set reflects the first traversal; for
+    // later pages this can only make the page-level prune more conservative (keep more), never
+    // less.
+    QPDFObjGen dict_og;
+    bool dict_cacheable = false;
+    if (!oh().isFormXObject()) {
+        auto xdict = getAttribute("/Resources", false).getKeyIfDict("/XObject");
+        if (xdict.isIndirect()) {
+            dict_og = xdict.getObjGen();
+            auto it = cache.dict_scans.find(dict_og);
+            if (it != cache.dict_scans.end()) {
+                if (!it->second.first) {
+                    unresolved = it->second.second;
+                    removeUnreferencedResourcesHelper(*this, unresolved, &cache);
+                }
+                return;
+            }
+            dict_cacheable = true;
+        }
+    }
+
     forEachFormXObject(
         true,
-        [&any_failures, &unresolved](QPDFObjectHandle& obj, QPDFObjectHandle&, std::string const&) {
-            if (!removeUnreferencedResourcesHelper(QPDFPageObjectHelper(obj), unresolved)) {
+        [&any_failures, &unresolved, &cache](
+            QPDFObjectHandle& obj, QPDFObjectHandle&, std::string const&) {
+            if (!removeUnreferencedResourcesHelper(QPDFPageObjectHelper(obj), unresolved, &cache)) {
                 any_failures = true;
             }
         });
+    if (dict_cacheable) {
+        cache.dict_scans.emplace(dict_og, std::make_pair(any_failures, unresolved));
+    }
     if (oh().isFormXObject() || (!any_failures)) {
-        removeUnreferencedResourcesHelper(*this, unresolved);
+        removeUnreferencedResourcesHelper(*this, unresolved, &cache);
     }
 }
 

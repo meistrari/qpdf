@@ -289,6 +289,24 @@ class QPDFPageObjectHelper: public QPDFObjectHelper
     QPDF_DLL
     void removeUnreferencedResources();
 
+    // Cache shared across removeUnreferencedResources calls for multiple pages of the same
+    // document. Shared form XObjects and shared /XObject resource dictionaries are scanned once
+    // per document instead of once per page, which turns page splitting of documents with shared
+    // resources from quadratic to linear. Callers that process many pages should create one
+    // ResourceCache and pass it to every page (see
+    // QPDFPageDocumentHelper::removeUnreferencedResources). The cache is only valid for the
+    // document the pages belong to and must not outlive it.
+    struct ResourceCache
+    {
+        // form XObject obj/gen -> (helper result, names that object left unresolved)
+        std::map<QPDFObjGen, std::pair<bool, std::set<std::string>>> form_results;
+        // shared /XObject resource dict obj/gen -> (any nested helper failed, union of
+        // unresolved names across the form XObjects reachable from it)
+        std::map<QPDFObjGen, std::pair<bool, std::set<std::string>>> dict_scans;
+    };
+    QPDF_DLL
+    void removeUnreferencedResources(ResourceCache& cache);
+
     // Return a new QPDFPageObjectHelper that is a duplicate of the page. The returned object is an
     // indirect object that is ready to be inserted into the same or a different QPDF object using
     // any of the addPage methods in QPDFPageDocumentHelper or QPDF. Without calling one of those
@@ -402,8 +420,12 @@ class QPDFPageObjectHelper: public QPDFObjectHelper
         bool copy_if_shared,
         std::function<QPDFObjectHandle()> get_fallback,
         bool copy_if_fallback);
-    static bool
-    removeUnreferencedResourcesHelper(QPDFPageObjectHelper ph, std::set<std::string>& unresolved);
+    static bool removeUnreferencedResourcesHelper(
+        QPDFPageObjectHelper ph, std::set<std::string>& unresolved, ResourceCache* cache);
+    static bool removeUnreferencedResourcesImpl(
+        QPDFPageObjectHelper ph,
+        std::set<std::string>& unresolved,
+        std::set<std::string>& local_unresolved);
 
     class Members
     {

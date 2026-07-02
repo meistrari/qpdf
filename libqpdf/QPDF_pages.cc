@@ -602,8 +602,11 @@ QPDFPageDocumentHelper::pushInheritedAttributesToPage()
 void
 QPDFPageDocumentHelper::removeUnreferencedResources()
 {
+    // One cache for the whole document so shared form XObjects and shared resource dictionaries
+    // are scanned once instead of once per page.
+    QPDFPageObjectHelper::ResourceCache cache;
     for (auto& ph: getAllPages()) {
-        ph.removeUnreferencedResources();
+        ph.removeUnreferencedResources(cache);
     }
 }
 
