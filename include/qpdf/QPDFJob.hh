@@ -509,6 +509,9 @@ class QPDFJob
     // Output generation
     void doSplitPages(QPDF& pdf);
     void doMultiOutput(QPDF& pdf);
+    bool multiOutputCanShard() const;
+    void doMultiOutputSharded(QPDF& pdf, bool remove_unref, int n_threads);
+    std::unique_ptr<QPDF> buildMultiOutputOne(QPDF& src, OutputSpec const& spec);
     void setWriterOptions(qpdf::Writer&);
     void setWriterOptionsThreadSafe(qpdf::Writer&);
     void setEncryptionOptions(QPDFWriter&);
