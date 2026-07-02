@@ -3101,11 +3101,173 @@ QPDFJob::doSplitPages(QPDF& pdf)
     }
 }
 
+std::unique_ptr<QPDF>
+QPDFJob::buildMultiOutputOne(QPDF& src, OutputSpec const& spec)
+{
+    auto& doc = src.doc();
+    auto& pldh = doc.page_labels();
+    auto& afdh = doc.acroform();
+    std::vector<QPDFObjectHandle> const& pages = doc.pages().all();
+    int num_pages = static_cast<int>(pages.size());
+
+    std::vector<int> page_indices = parseNumrange(spec.page_range.c_str(), num_pages);
+
+    auto outpdf = std::make_unique<QPDF>();
+    outpdf->doc().config(m->d_cfg);
+    outpdf->emptyPDF();
+    impl::AcroForm* out_afdh = afdh.hasAcroForm() ? &outpdf->doc().acroform() : nullptr;
+
+    for (int pageno : page_indices) {
+        QPDFObjectHandle page = pages.at(QIntC::to_size(pageno - 1));
+        outpdf->addPage(page, false);
+        auto new_page = added_page(*outpdf, page);
+        if (out_afdh) {
+            try {
+                out_afdh->fixCopiedAnnotations(new_page, page, afdh);
+            } catch (std::exception& e) {
+                src.warn(
+                    qpdf_e_damaged_pdf,
+                    "",
+                    0,
+                    ("Exception caught while fixing copied annotations. This may be a qpdf "
+                     "bug." +
+                     std::string("Exception: ") + e.what()));
+            }
+        }
+    }
+
+    if (pldh.hasPageLabels()) {
+        std::vector<QPDFObjectHandle> labels;
+        int out_pageno = 0;
+        for (int pageno : page_indices) {
+            pldh.getLabelsForPageRange(
+                QIntC::to_longlong(pageno - 1),
+                QIntC::to_longlong(pageno - 1),
+                out_pageno++,
+                labels);
+        }
+        QPDFObjectHandle page_labels = QPDFObjectHandle::newDictionary();
+        page_labels.replaceKey("/Nums", QPDFObjectHandle::newArray(labels));
+        outpdf->getRoot().replaceKey("/PageLabels", page_labels);
+    }
+
+    return outpdf;
+}
+
+bool
+QPDFJob::multiOutputCanShard() const
+{
+    // The sharded threaded path reopens the input file once per worker, so it is only usable
+    // when the in-memory document is exactly the file on disk: a named regular input file and
+    // none of the options that transform the document between processFile and output writing
+    // (see createQPDF and handleTransformations).
+    return !m->infile_name().empty() && m->infile_name() != "-" && !m->json_input &&
+        m->update_from_json.empty() && m->inputs.selections.empty() && m->rotations.empty() &&
+        m->underlay.empty() && m->overlay.empty() && !m->remove_acroform && !m->remove_info &&
+        !m->remove_metadata && !m->remove_structure && !m->remove_restrictions &&
+        !m->externalize_inline_images && !m->optimize_images && !m->generate_appearances &&
+        !m->flatten_annotations && !m->coalesce_contents && !m->flatten_rotation &&
+        !m->remove_page_labels && m->page_label_specs.empty();
+}
+
+void
+QPDFJob::doMultiOutputSharded(QPDF& pdf, bool remove_unref, int n_threads)
+{
+    // Same global preconditions as the bundled threaded path (see doMultiOutput below).
+    if (m->compression_level >= 0) {
+        Pl_Flate::setCompressionLevel(m->compression_level);
+    }
+    normalizeEncryptionPasswords();
+    (void)QPDFCryptoProvider::getImpl();
+
+    // One complete QPDF per worker. QPDF instances are not thread-safe (lazy object resolution
+    // mutates the object cache and the shared InputSource), and processFile mutates shared job
+    // state (max_input_version), so every open happens sequentially here before any worker
+    // starts. Worker 0 reuses the already-open primary instance.
+    std::vector<std::unique_ptr<QPDF>> extra_sources;
+    std::vector<QPDF*> sources;
+    sources.push_back(&pdf);
+    for (int i = 1; i < n_threads; ++i) {
+        std::unique_ptr<QPDF> src;
+        processFile(src, m->infile_nm(), m->password.data(), true, true);
+        sources.push_back(src.get());
+        extra_sources.push_back(std::move(src));
+    }
+
+    std::vector<std::exception_ptr> errors(m->output_specs.size());
+    std::atomic<size_t> next_idx{0};
+    std::mutex log_mutex;
+
+    auto worker = [&](size_t worker_idx) {
+        QPDF& src = *sources[worker_idx];
+        int num_pages = static_cast<int>(src.doc().pages().all().size());
+        // Per-worker prune state. Workers steal specs from a shared counter, so each worker
+        // prunes only the pages of the outputs it actually processes, at most once each, with a
+        // per-worker cache making shared resources a one-time cost per worker.
+        QPDFPageObjectHelper::ResourceCache rur_cache;
+        std::set<int> pruned;
+        while (true) {
+            size_t idx = next_idx.fetch_add(1);
+            if (idx >= m->output_specs.size()) {
+                break;
+            }
+            auto const& spec = m->output_specs[idx];
+            try {
+                if (remove_unref) {
+                    for (int pageno : parseNumrange(spec.page_range.c_str(), num_pages)) {
+                        if (pruned.insert(pageno).second) {
+                            QPDFPageObjectHelper ph(
+                                src.doc().pages().all().at(QIntC::to_size(pageno - 1)));
+                            ph.removeUnreferencedResources(rur_cache);
+                        }
+                    }
+                }
+                auto outpdf = buildMultiOutputOne(src, spec);
+                Writer w(*outpdf, m->w_cfg);
+                w.setOutputFilename(spec.filename.data());
+                setWriterOptionsThreadSafe(w);
+                w.write();
+                doIfVerbose([&](Pipeline& v, std::string const& prefix) {
+                    std::lock_guard<std::mutex> lock(log_mutex);
+                    v << prefix << ": wrote file " << spec.filename << "\n";
+                });
+            } catch (...) {
+                errors[idx] = std::current_exception();
+            }
+        }
+    };
+
+    // Same EAGAIN-tolerant spawning as the bundled path: the work-stealing counter lets any
+    // number of workers — even just the main thread — drain every output.
+    std::vector<std::thread> threads;
+    for (int i = 1; i < n_threads; ++i) {
+        try {
+            threads.emplace_back(worker, static_cast<size_t>(i));
+        } catch (std::system_error const&) {
+            break;
+        }
+    }
+    worker(0);
+
+    for (auto& t : threads) {
+        t.join();
+    }
+
+    for (auto* src : sources) {
+        if (!src->getWarnings().empty()) {
+            m->warnings = true;
+        }
+    }
+    for (auto& ep : errors) {
+        if (ep) {
+            std::rethrow_exception(ep);
+        }
+    }
+}
+
 void
 QPDFJob::doMultiOutput(QPDF& pdf)
 {
-    auto& doc = pdf.doc();
-
     // Generate filenames from the output pattern (same rules as split-pages)
     std::string before;
     std::string after;
@@ -3136,16 +3298,6 @@ QPDFJob::doMultiOutput(QPDF& pdf)
         }
     }
 
-    if (shouldRemoveUnreferencedResources(pdf)) {
-        QPDFPageDocumentHelper dh(pdf);
-        dh.removeUnreferencedResources();
-    }
-
-    auto& pldh = doc.page_labels();
-    auto& afdh = doc.acroform();
-    std::vector<QPDFObjectHandle> const& pages = doc.pages().all();
-    int num_pages = static_cast<int>(pages.size());
-
     // Determine effective thread count
     int n_threads = m->multi_output_threads;
     if (n_threads == 0) {
@@ -3159,50 +3311,25 @@ QPDFJob::doMultiOutput(QPDF& pdf)
     }
     bool use_threads = (n_threads > 1);
 
-    // Lambda: build one output QPDF for a given spec. Used by both paths.
+    bool remove_unref = shouldRemoveUnreferencedResources(pdf);
+
+    // Sharded threaded path: each worker owns a complete QPDF opened from the input file, so
+    // the removeUnreferencedResources pre-pass, page copying, and writing all run in parallel
+    // with no shared mutable state (the same isolation model the bundled path uses for writing,
+    // extended to the whole per-output pipeline). Peak memory is one source document plus one
+    // output per worker instead of all outputs at once.
+    if (use_threads && multiOutputCanShard()) {
+        doMultiOutputSharded(pdf, remove_unref, n_threads);
+        return;
+    }
+
+    if (remove_unref) {
+        QPDFPageDocumentHelper dh(pdf);
+        dh.removeUnreferencedResources();
+    }
+
     auto build_output = [&](OutputSpec const& spec) -> std::unique_ptr<QPDF> {
-        std::vector<int> page_indices = parseNumrange(spec.page_range.c_str(), num_pages);
-
-        auto outpdf = std::make_unique<QPDF>();
-        outpdf->doc().config(m->d_cfg);
-        outpdf->emptyPDF();
-        impl::AcroForm* out_afdh = afdh.hasAcroForm() ? &outpdf->doc().acroform() : nullptr;
-
-        for (int pageno : page_indices) {
-            QPDFObjectHandle page = pages.at(QIntC::to_size(pageno - 1));
-            outpdf->addPage(page, false);
-            auto new_page = added_page(*outpdf, page);
-            if (out_afdh) {
-                try {
-                    out_afdh->fixCopiedAnnotations(new_page, page, afdh);
-                } catch (std::exception& e) {
-                    pdf.warn(
-                        qpdf_e_damaged_pdf,
-                        "",
-                        0,
-                        ("Exception caught while fixing copied annotations. This may be a qpdf "
-                         "bug." +
-                         std::string("Exception: ") + e.what()));
-                }
-            }
-        }
-
-        if (pldh.hasPageLabels()) {
-            std::vector<QPDFObjectHandle> labels;
-            int out_pageno = 0;
-            for (int pageno : page_indices) {
-                pldh.getLabelsForPageRange(
-                    QIntC::to_longlong(pageno - 1),
-                    QIntC::to_longlong(pageno - 1),
-                    out_pageno++,
-                    labels);
-            }
-            QPDFObjectHandle page_labels = QPDFObjectHandle::newDictionary();
-            page_labels.replaceKey("/Nums", QPDFObjectHandle::newArray(labels));
-            outpdf->getRoot().replaceKey("/PageLabels", page_labels);
-        }
-
-        return outpdf;
+        return buildMultiOutputOne(pdf, spec);
     };
 
     if (!use_threads) {
